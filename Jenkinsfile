@@ -134,8 +134,43 @@ pipeline {
                 echo 'Docker deployment completed!'
             }
         }
-
+ 
         
+stage('Deploy to AWS EC2') {
+    steps {
+        echo 'Deploying latest image from ECR to AWS EC2...'
+
+        sh '''
+            set -eu
+
+            ECR_REGISTRY=996009836361.dkr.ecr.ap-southeast-2.amazonaws.com
+            ECR_REPOSITORY=my-nginx-website
+
+            ssh \
+            -i /var/lib/jenkins/.ssh/aws_ec2_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            ec2-user@3.107.202.218 \
+            "set -e;
+            aws ecr get-login-password \
+                --region ap-southeast-2 |
+            sudo docker login \
+                --username AWS \
+                --password-stdin $ECR_REGISTRY;
+            sudo docker pull \
+                $ECR_REGISTRY/$ECR_REPOSITORY:$BUILD_NUMBER;
+            sudo docker rm -f jenkins-ecr-deploy || true;
+            sudo docker run -d \
+                --name jenkins-ecr-deploy \
+                --restart unless-stopped \
+                -p 8082:80 \
+                $ECR_REGISTRY/$ECR_REPOSITORY:$BUILD_NUMBER"
+        '''
+
+        echo 'AWS EC2 deployment completed!'
+    }
+}
+
         stage('Verify Deployment') {
             steps {
                 echo 'Verifying both website deployments...'
@@ -155,6 +190,25 @@ pipeline {
                 '''
             }
         }
+        
+stage('Verify AWS EC2') {
+    steps {
+        echo 'Verifying AWS EC2 deployment...'
+
+        sh '''
+            set -eu
+
+            ssh \
+            -i /var/lib/jenkins/.ssh/aws_ec2_deploy \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            ec2-user@3.107.202.218 \
+            "curl -fsS -o /dev/null \
+            -w 'HTTP %{http_code}\\n' \
+            http://localhost:8082"
+        '''
+    }
+}
 
     }
 
