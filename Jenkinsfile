@@ -158,9 +158,10 @@ stage('Deploy to AWS EC2') {
             CONFIG=/etc/nginx/conf.d/blue-green.conf
 
             # Detect the environment currently receiving traffic.
-            ACTIVE_PORT=$(sudo sed -n \
-                's/.*proxy_pass http:\/\/127\.0\.0\.1:\([0-9][0-9]*\);.*/\1/p' \
-                "$CONFIG" | head -n 1)
+                        ACTIVE_PORT=$(sudo grep 'proxy_pass' "$CONFIG" |
+                grep -o ':[0-9][0-9]*;' |
+                head -n 1 |
+                tr -d ':;')
 
             if [ "$ACTIVE_PORT" = "8083" ]; then
                 TARGET_PORT=8082
