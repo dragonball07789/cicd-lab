@@ -138,7 +138,7 @@ pipeline {
         
 stage('Deploy to AWS EC2') {
     steps {
-        echo 'Deploying latest image from ECR to AWS EC2...'
+        echo 'Starting automated Blue-Green deployment...'
 
         sh '''
             set -eu
@@ -151,23 +151,116 @@ stage('Deploy to AWS EC2') {
             -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             ec2-user@3.107.202.218 \
-            "set -e;
+            "ECR_REGISTRY=$ECR_REGISTRY ECR_REPOSITORY=$ECR_REPOSITORY BUILD_NUMBER=$BUILD_NUMBER bash -s" <<'REMOTE'
+
+            set -euo pipefail
+
+            CONFIG=/etc/nginx/conf.d/blue-green.conf
+
+            # Detect the environment currently receiving traffic.
+            ACTIVE_PORT=$(sudo sed -n \
+                's/.*proxy_pass http:\/\/127\.0\.0\.1:\([0-9][0-9]*\);.*/\1/p' \
+                "$CONFIG" | head -n 1)
+
+            if [ "$ACTIVE_PORT" = "8083" ]; then
+                TARGET_PORT=8082
+                TARGET_NAME=jenkins-ecr-deploy
+                TARGET_ENV=Blue
+            elif [ "$ACTIVE_PORT" = "8082" ]; then
+                TARGET_PORT=8083
+                TARGET_NAME=website-green
+                TARGET_ENV=Green
+            else
+                echo "ERROR: Could not identify active environment."
+                exit 1
+            fi
+
+            IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$BUILD_NUMBER"
+
+            echo "Currently active port: $ACTIVE_PORT"
+            echo "Deploying to $TARGET_ENV on port $TARGET_PORT"
+            echo "Image: $IMAGE"
+
+            # Authenticate with ECR.
             aws ecr get-login-password \
                 --region ap-southeast-2 |
             sudo docker login \
                 --username AWS \
-                --password-stdin $ECR_REGISTRY;
-            sudo docker pull \
-                $ECR_REGISTRY/$ECR_REPOSITORY:$BUILD_NUMBER;
-            sudo docker rm -f jenkins-ecr-deploy || true;
+                --password-stdin "$ECR_REGISTRY"
+
+            # Pull the new image.
+            sudo docker pull "$IMAGE"
+
+            # Replace only the inactive environment.
+            sudo docker rm -f "$TARGET_NAME" || true
+
             sudo docker run -d \
-                --name jenkins-ecr-deploy \
+                --name "$TARGET_NAME" \
                 --restart unless-stopped \
-                -p 8082:80 \
-                $ECR_REGISTRY/$ECR_REPOSITORY:$BUILD_NUMBER"
+                -p "$TARGET_PORT:80" \
+                "$IMAGE"
+
+            # Health check before switching traffic.
+            echo "Checking $TARGET_ENV health..."
+
+            HEALTHY=false
+
+            for attempt in $(seq 1 10); do
+                if curl -fsS "http://localhost:$TARGET_PORT/" \
+                    -o /dev/null; then
+                    HEALTHY=true
+                    break
+                fi
+
+                echo "Waiting for application... attempt $attempt"
+                sleep 3
+            done
+
+            if [ "$HEALTHY" != "true" ]; then
+                echo "ERROR: $TARGET_ENV health check failed."
+                exit 1
+            fi
+
+            echo "$TARGET_ENV health check passed!"
+
+            
+# Back up proxy configuration before switching.
+sudo cp "$CONFIG" "$CONFIG.previous"
+
+# Point Nginx to the new environment.
+sudo sed -i \
+    "s#proxy_pass http://127.0.0.1:[0-9]*;#proxy_pass http://127.0.0.1:$TARGET_PORT;#" \
+    "$CONFIG"
+
+# Validate the new configuration.
+if ! sudo nginx -t; then
+    echo "ERROR: Nginx configuration invalid. Restoring previous configuration."
+    sudo cp "$CONFIG.previous" "$CONFIG"
+    exit 1
+fi
+
+# Reload Nginx. Restore the old configuration if reload fails.
+if ! sudo systemctl reload nginx; then
+    echo "ERROR: Nginx reload failed. Restoring previous configuration."
+    sudo cp "$CONFIG.previous" "$CONFIG"
+    sudo nginx -t && sudo systemctl reload nginx
+    exit 1
+fi
+
+# Verify the website through the actual traffic entry point.
+if ! curl -fsS http://localhost:80/ -o /dev/null; then
+    echo "ERROR: Website verification failed. Rolling back."
+    sudo cp "$CONFIG.previous" "$CONFIG"
+    sudo nginx -t && sudo systemctl reload nginx
+    exit 1
+fi
+
+echo "Traffic successfully switched to $TARGET_ENV!"
+
+REMOTE
         '''
 
-        echo 'AWS EC2 deployment completed!'
+        echo 'Blue-Green deployment completed!'
     }
 }
 
@@ -193,7 +286,7 @@ stage('Deploy to AWS EC2') {
         
 stage('Verify AWS EC2') {
     steps {
-        echo 'Verifying AWS EC2 deployment...'
+        echo 'Verifying active Blue-Green deployment through Nginx...'
 
         sh '''
             set -eu
@@ -204,8 +297,8 @@ stage('Verify AWS EC2') {
             -o StrictHostKeyChecking=yes \
             ec2-user@3.107.202.218 \
             "curl -fsS -o /dev/null \
-            -w 'HTTP %{http_code}\\n' \
-            http://localhost:8082"
+            -w 'Active website HTTP: %{http_code}\\n' \
+            http://localhost:80"
         '''
     }
 }
